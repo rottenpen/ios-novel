@@ -154,8 +154,15 @@ struct ReaderView: View {
                         .ignoresSafeArea()
                         .allowsHitTesting(false)
                 }
-                if showControls { controlOverlay }
+                controlOverlay
             }
+            .background {
+                ReaderEdgeExit(enabled: !showControls && !showSettings && !showCatalog && !showBookmarks && !showSourceSwitch && !showCopyActions) {
+                    shelf.flush()
+                    dismiss()
+                }
+            }
+            .coordinateSpace(name: "readerScreen")
             // 主题切换时正文/背景颜色平滑渐变
             .animation(DS.Motion.gentle, value: theme.id)
             .task(id: layout) {
@@ -249,6 +256,8 @@ struct ReaderView: View {
                                 .foregroundStyle(theme.text)
                                 .textSelection(.enabled)
                                 .frame(maxWidth: .infinity, alignment: .leading)
+                                .contentShape(Rectangle())
+                                .simultaneousGesture(TapGesture().onEnded { toggleControls() })
                         case .image(let url):
                             AsyncImage(url: URL(string: url)) { phase in
                                 if let image = phase.image {
@@ -263,6 +272,8 @@ struct ReaderView: View {
                             }
                             .frame(maxWidth: .infinity)
                             .clipShape(RoundedRectangle(cornerRadius: DS.Radius.md))
+                            .contentShape(Rectangle())
+                            .simultaneousGesture(TapGesture().onEnded { toggleControls() })
                         }
                     }
                 }
@@ -292,6 +303,7 @@ struct ReaderView: View {
             })
         }
         .coordinateSpace(name: "readerScroll")
+        .scrollDisabled(showControls)
         .onPreferenceChange(ScrollMetricsKey.self) { metrics in
             let viewport = layout.height
             let content = max(metrics.contentHeight, viewport + 1)
@@ -334,14 +346,18 @@ struct ReaderView: View {
             else if location.x > layout.width * 0.7 { turn(1) }
             else { withAnimation(DS.Motion.quick) { showControls = true } }
         }
-        .gesture(DragGesture(minimumDistance: 8)
+        .gesture(DragGesture(minimumDistance: 8, coordinateSpace: .named("readerScreen"))
             .updating($dragTranslation) { value, translation, transaction in
-                guard settlingOffset == nil, !showCopyActions, !showControls,
+                guard !PageTurnGesture.isExitEdge(startX: value.startLocation.x),
+                      settlingOffset == nil, !showCopyActions, !showControls,
                       !reader.isLoading, reader.pagination != nil else { return }
                 transaction.animation = nil
                 translation = value.translation
             }
-            .onEnded { value in finishDrag(value.translation, layout: layout) })
+            .onEnded { value in
+                guard !PageTurnGesture.isExitEdge(startX: value.startLocation.x) else { return }
+                finishDrag(value.translation, layout: layout)
+            })
         // 同时识别，不让点击和拖动等待系统 contextMenu 的长按判定。
         .simultaneousGesture(LongPressGesture(minimumDuration: 0.45, maximumDistance: 8)
             .onEnded { _ in
@@ -479,16 +495,22 @@ struct ReaderView: View {
 
     // MARK: - 控制层
 
+    private func toggleControls() {
+        guard settlingOffset == nil, !showCopyActions,
+              !showSettings, !showCatalog, !showBookmarks, !showSourceSwitch else { return }
+        withAnimation(reduceMotion ? nil : DS.Motion.quick) { showControls.toggle() }
+    }
+
     private var controlOverlay: some View {
         VStack(spacing: 0) {
-            // 顶栏从顶部滑入
             if showControls {
                 topBar
                     .transition(.move(edge: .top).combined(with: .opacity))
-            }
-            Spacer(minLength: 0)
-            // 底栏从底部滑入
-            if showControls {
+                // 接住中间区域的触摸，不穿透到滚动正文或翻页手势。
+                Color.clear
+                    .contentShape(Rectangle())
+                    .onTapGesture { toggleControls() }
+                    .frame(maxWidth: .infinity, maxHeight: .infinity)
                 bottomBar
                     .transition(.move(edge: .bottom).combined(with: .opacity))
             }
