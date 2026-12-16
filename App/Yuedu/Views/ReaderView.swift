@@ -222,6 +222,10 @@ struct ReaderView: View {
                 }
             }
         }
+        .onChange(of: downloader.notice) { _, notice in
+            guard let notice, notice.bookUrl == book.bookUrl else { return }
+            reader.message = notice.message
+        }
         .toast($reader.message)
     }
 
@@ -440,7 +444,7 @@ struct ReaderView: View {
         }
         guard !chapters.isEmpty else { return }
         downloader.start(book: book, chapters: chapters, source: source, shelf: shelf)
-        reader.message = "开始下载整本，可在书架查看进度"
+        if downloadingThis { reader.message = "开始下载剩余 \(downloader.progress.total) 章" }
     }
 
     private func turn(_ direction: Int) {
@@ -522,15 +526,30 @@ struct ReaderView: View {
             Button { shelf.flush(); dismiss() } label: {
                 Image(systemName: "chevron.left")
             }.accessibilityLabel("退出阅读")
-            Text(book.name)
-                .font(.subheadline.weight(.medium))
-                .lineLimit(1)
-            Spacer()
-            Button { toggleDownload() } label: {
-                Image(systemName: downloadingThis ? "stop.circle.fill" : "arrow.down.circle")
-                    .foregroundStyle(downloadingThis ? DS.highlight : DS.accent)
+            VStack(alignment: .leading, spacing: 2) {
+                Text(book.name)
+                    .font(.subheadline.weight(.medium))
+                    .lineLimit(1)
+                if downloadingThis {
+                    let progress = downloader.progress
+                    Text("下载中 \(progress.handled)/\(progress.total)")
+                        .font(.caption2).monospacedDigit()
+                        .foregroundStyle(.secondary)
+                        .lineLimit(1)
+                }
             }
-            .accessibilityLabel(downloadingThis ? "停止下载" : "下载整本")
+            Spacer()
+            if !downloadingThis, shelf.cachedChapters(for: book.bookUrl).isComplete(total: chapters.count) {
+                Image(systemName: "checkmark.circle.fill")
+                    .foregroundStyle(.green)
+                    .accessibilityLabel("已缓存全本")
+            } else {
+                Button { toggleDownload() } label: {
+                    Image(systemName: downloadingThis ? "stop.circle.fill" : "arrow.down.circle")
+                        .foregroundStyle(downloadingThis ? DS.highlight : DS.accent)
+                }
+                .accessibilityLabel(downloadingThis ? "停止下载" : "下载整本")
+            }
             Button { showSourceSwitch = true } label: {
                 Label("换源", systemImage: "arrow.triangle.swap")
                     .font(.subheadline)
@@ -803,6 +822,7 @@ struct ReaderView: View {
     private var catalogSheet: some View {
         NavigationStack {
             ScrollViewReader { proxy in
+                let indexes = shelf.cachedChapters(for: book.bookUrl).indexes
                 List(chapters.indices, id: \.self) { index in
                     Button {
                         goTo(index)
@@ -820,9 +840,7 @@ struct ReaderView: View {
                                 Image(systemName: "location.fill")
                                     .font(.caption2)
                                     .foregroundStyle(DS.accent)
-                            } else if shelf.hasContent(
-                                bookUrl: book.bookUrl, chapterIndex: index
-                            ) {
+                            } else if indexes.contains(index) {
                                 Image(systemName: "arrow.down.circle.fill")
                                     .font(.caption2)
                                     .foregroundStyle(.secondary.opacity(0.5))

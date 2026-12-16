@@ -23,7 +23,7 @@ public final class DownloadManager: ObservableObject {
         public var completed: Int
         /// 失败数
         public var failed: Int
-        /// 本次开始前就已缓存、被跳过的章节数
+        /// 已有缓存、无需再次下载的章节数
         public var skipped: Int
 
         public var handled: Int { completed + failed }
@@ -39,10 +39,20 @@ public final class DownloadManager: ObservableObject {
     /// 正在下载的书，nil 表示空闲
     @Published public private(set) var activeBookUrl: String?
     @Published public private(set) var progress = Progress(total: 0, completed: 0, failed: 0, skipped: 0)
-    /// 失败的章节下标，可用于重试
+    /// 只允许重试同一本书、同一书源且目录位置仍对应原章节的失败项。
     @Published public private(set) var failedChapters: [Int] = []
-    /// 面向用户的结果提示，完成或取消后写入
-    @Published public var message: String?
+    private var failedURLs: [Int: String] = [:]
+    private var lastBook: Book?
+    private var cacheObserver: AnyCancellable?
+
+    public struct Notice: Equatable, Sendable {
+        public let id = UUID()
+        public let bookUrl: String
+        public let message: String
+    }
+
+    @Published public private(set) var notice: Notice?
+    public var message: String? { notice?.message }
 
     private var task: Task<Void, Never>?
     private var generation = UUID()
@@ -66,6 +76,11 @@ public final class DownloadManager: ObservableObject {
         activeBookUrl == bookUrl
     }
 
+    public func retryableChapters(for book: Book, chapters: [BookChapter]) -> [Int] {
+        guard lastBook?.bookUrl == book.bookUrl, lastBook?.origin == book.origin else { return [] }
+        return failedChapters.filter { chapters[safeIndex: $0]?.url == failedURLs[$0] }
+    }
+
     /// 开始下载。
     ///
     /// - Parameters:
@@ -80,49 +95,66 @@ public final class DownloadManager: ObservableObject {
         range: [Int]? = nil,
         maxConcurrent: Int = 4
     ) {
+        let url = book.bookUrl
         guard !isDownloading else {
-            message = "已有下载任务在进行，请先停止"
+            notice = Notice(bookUrl: url, message: "已有下载任务在进行，请先停止")
             return
         }
         guard !chapters.isEmpty else {
-            message = "目录为空，无法下载"
+            notice = Notice(bookUrl: url, message: "目录为空，无法下载")
             return
         }
 
-        let targets = (range ?? Array(chapters.indices)).filter { chapters.indices.contains($0) }
-        // 已缓存的不再重复请求，这样「继续下载」天然就是断点续传
-        let pending = targets.filter { !shelf.hasContent(bookUrl: book.bookUrl, chapterIndex: $0) }
-        let skipped = targets.count - pending.count
-
-        guard !pending.isEmpty else {
-            progress = Progress(total: 0, completed: 0, failed: 0, skipped: skipped)
-            message = skipped > 0 ? "已全部缓存，无需下载" : "没有可下载的章节"
-            return
-        }
-
-        activeBookUrl = book.bookUrl
-        progress = Progress(total: pending.count, completed: 0, failed: 0, skipped: skipped)
+        var seen = Set<Int>()
+        let targets = range?.filter { chapters.indices.contains($0) && seen.insert($0).inserted }
+            ?? Array(chapters.indices)
+        // 先用内存快照同步反馈。首次扫描或先前的正文写入可能仍在进行。
+        let cached = shelf.cachedChapters(for: url).indexes
+        let skipped = targets.count(where: cached.contains)
+        cacheObserver = nil
+        lastBook = book
         failedChapters = []
+        failedURLs = [:]
+        notice = nil
+        progress = Progress(total: targets.count - skipped, completed: 0, failed: 0, skipped: skipped)
+        guard progress.total > 0 else {
+            notice = Notice(bookUrl: url, message: skipped > 0 ? "已全部缓存，无需下载" : "没有可下载的章节")
+            return
+        }
+
+        // 移出书架、换源、清除缓存都要先废弃旧请求，包括 URL 未变的换源。
+        cacheObserver = shelf.cacheWillClear.sink { [weak self] cleared in
+            guard let self, cleared == nil || cleared == url else { return }
+            self.stop()
+            self.failedChapters = []
+            self.failedURLs = [:]
+            self.notice = nil
+        }
+        activeBookUrl = url
         generation = UUID()
         let token = generation
 
         task = Task { [weak self] in
             await self?.run(
                 book: book, chapters: chapters, source: source, shelf: shelf,
-                pending: pending, maxConcurrent: max(1, maxConcurrent), token: token
+                targets: targets, maxConcurrent: max(1, maxConcurrent), token: token
             )
         }
     }
 
     /// 停止当前下载，已完成的部分保留
     public func cancel() {
-        guard isDownloading else { return }
+        guard let url = activeBookUrl else { return }
+        stop()
+        let done = progress.completed
+        notice = Notice(bookUrl: url, message: done > 0 ? "已停止下载，已缓存 \(done) 章" : "已停止下载")
+    }
+
+    private func stop() {
         generation = UUID()
         task?.cancel()
         task = nil
-        let done = progress.completed
         activeBookUrl = nil
-        message = done > 0 ? "已停止下载，已缓存 \(done) 章" : "已停止下载"
     }
 
     /// 重试上一次失败的章节
@@ -130,7 +162,7 @@ public final class DownloadManager: ObservableObject {
         book: Book, chapters: [BookChapter], source: BookSource,
         shelf: BookshelfRepository, maxConcurrent: Int = 4
     ) {
-        let targets = failedChapters
+        let targets = retryableChapters(for: book, chapters: chapters)
         guard !targets.isEmpty else { return }
         start(book: book, chapters: chapters, source: source, shelf: shelf,
               range: targets, maxConcurrent: maxConcurrent)
@@ -138,32 +170,61 @@ public final class DownloadManager: ObservableObject {
 
     private func run(
         book: Book, chapters: [BookChapter], source: BookSource,
-        shelf: BookshelfRepository, pending: [Int], maxConcurrent: Int, token: UUID
+        shelf: BookshelfRepository, targets: [Int], maxConcurrent: Int, token: UUID
     ) async {
+        guard generation == token, !Task.isCancelled else { return }
+        let catalogSaved = await shelf.prepareDownloadCatalog(chapters, for: book.bookUrl)
+        guard generation == token, !Task.isCancelled else { return }
+        let cached = shelf.cachedChapters(for: book.bookUrl).indexes
+        let pending = targets.filter { !cached.contains($0) }
+        progress = Progress(total: pending.count, completed: 0, failed: 0, skipped: targets.count - pending.count)
+        guard catalogSaved else {
+            failedChapters = pending.sorted()
+            for index in pending { failedURLs[index] = chapters[index].url }
+            progress.failed = pending.count
+            finish(book: book, message: "目录保存失败，请检查可用存储空间后重试")
+            return
+        }
+        guard !pending.isEmpty else {
+            finish(book: book, message: "已全部缓存，无需下载")
+            return
+        }
+
+        var writeFailed = false
         await withTaskGroup(of: (Int, String?).self) { group in
             var iterator = pending.makeIterator()
             var running = 0
 
-            func addNext() -> Bool {
-                guard let index = iterator.next() else { return false }
-                let chapter = chapters[index]
-                let next = chapters[safeIndex: index + 1]?.url
-                let fetch = fetcher
-                group.addTask {
-                    // 卷标题没有正文，直接落标题，避免无谓请求
-                    if chapter.isVolume, chapter.url.hasPrefix(chapter.title) {
-                        return (index, chapter.title)
+            @MainActor func addNext() -> Bool {
+                // 阅读器可能已经预加载了排队中的章节。
+                while let index = iterator.next() {
+                    if shelf.cachedChapters(for: book.bookUrl).indexes.contains(index) {
+                        progress.total -= 1
+                        progress.skipped += 1
+                        continue
                     }
-                    do {
-                        let text = try await fetch(source, book, chapter, next)
-                        try Task.checkCancellation()
-                        return (index, text)
-                    } catch {
-                        // 单章失败不抛出，避免中断整个 group
-                        return (index, nil)
+                    let chapter = chapters[index]
+                    let next = chapters[safeIndex: index + 1]?.url
+                    let fetch = fetcher
+                    group.addTask {
+                        // 卷标题没有正文，直接落标题，避免无谓请求
+                        do {
+                            let text: String
+                            if chapter.isVolume, chapter.url.hasPrefix(chapter.title) {
+                                text = chapter.title
+                            } else {
+                                text = try await fetch(source, book, chapter, next)
+                            }
+                            try Task.checkCancellation()
+                            return (index, text.allSatisfy(\.isWhitespace) ? nil : text)
+                        } catch {
+                            // 单章失败不抛出，避免中断整个 group
+                            return (index, nil)
+                        }
                     }
+                    return true
                 }
-                return true
+                return false
             }
 
             while running < maxConcurrent, addNext() { running += 1 }
@@ -174,11 +235,20 @@ public final class DownloadManager: ObservableObject {
                     group.cancelAll()
                     return
                 }
+                var saved = false
                 if let text {
-                    shelf.saveContent(text, bookUrl: book.bookUrl, chapterIndex: index)
+                    saved = await shelf.saveDownloadedContent(text, bookUrl: book.bookUrl, chapterIndex: index)
+                    guard generation == token, !Task.isCancelled else {
+                        group.cancelAll()
+                        return
+                    }
+                    if !saved { writeFailed = true }
+                }
+                if saved {
                     progress.completed += 1
                 } else {
                     progress.failed += 1
+                    failedURLs[index] = chapters[index].url
                     failedChapters.append(index)
                 }
                 _ = addNext()
@@ -186,12 +256,15 @@ public final class DownloadManager: ObservableObject {
         }
 
         guard generation == token, !Task.isCancelled else { return }
-        // 落盘后再报完成，避免用户立即离线阅读时读不到
-        shelf.flush()
+        failedChapters.sort()
+        let summary = Self.summary(progress)
+        finish(book: book, message: writeFailed ? "\(summary)，请检查可用存储空间" : summary)
+    }
+
+    private func finish(book: Book, message: String) {
         activeBookUrl = nil
         task = nil
-        failedChapters.sort()
-        message = Self.summary(progress)
+        notice = Notice(bookUrl: book.bookUrl, message: message)
     }
 
     private static func summary(_ progress: Progress) -> String {

@@ -2,6 +2,7 @@
 // 来源与许可见仓库根目录 THIRD_PARTY_NOTICES.md（GPL-3.0）。
 import Foundation
 import Combine
+import os
 
 /// 书架条目：书籍 + 阅读进度
 public struct ShelfBook: Codable, Sendable, Identifiable, Hashable {
@@ -76,12 +77,23 @@ public final class BookshelfRepository: ObservableObject {
     private let cacheDirectory: URL
     private let queue = DispatchQueue(label: "com.yuedu.shelf-repo", qos: .utility)
 
+    // 磁盘操作在 queue 上串行执行，界面只读取内存，不等待读写队列。
+    private let initialScan = DispatchGroup()
+    private let contentIndex = OSAllocatedUnfairLock(initialState: [String: CachedChapters]())
+    let cacheWillClear = PassthroughSubject<String?, Never>()
+
     public init(fileName: String = "bookshelf.json", directory: URL? = nil) {
         let root = directory ?? AppPaths.documents
         self.fileURL = root.appendingPathComponent(fileName)
         self.cacheDirectory = root.appendingPathComponent("content", isDirectory: true)
         try? FileManager.default.createDirectory(at: cacheDirectory, withIntermediateDirectories: true)
         load()
+        // 独立扫描，冷启动打开上次阅读的章节时无需等待扫描结束。
+        DispatchQueue.global(qos: .utility).async(group: initialScan) { [weak self, cacheDirectory, contentIndex] in
+            let index = Self.scanContents(in: cacheDirectory)
+            contentIndex.withLock { $0 = index }
+            Task { @MainActor [weak self] in self?.objectWillChange.send() }
+        }
     }
 
     // MARK: - 书架
@@ -278,10 +290,31 @@ public final class BookshelfRepository: ObservableObject {
     }
 
     public func saveChapters(_ chapters: [BookChapter], for bookUrl: String) {
+        writeChapters(chapters, for: bookUrl) { _ in }
+    }
+
+    private func writeChapters(_ chapters: [BookChapter], for bookUrl: String,
+                               completion: @escaping @Sendable (Result<Void, Error>) -> Void) {
         let url = tocURL(for: bookUrl)
         queue.async {
-            guard let data = try? JSONEncoder().encode(chapters) else { return }
-            try? data.write(to: url, options: .atomic)
+            completion(Result {
+                let data = try JSONEncoder().encode(chapters)
+                try data.write(to: url, options: .atomic)
+            })
+        }
+    }
+
+    /// 清过缓存后，详情页可能仍持有目录。先确认目录可用，再开始下载正文。
+    func prepareDownloadCatalog(_ chapters: [BookChapter], for bookUrl: String) async -> Bool {
+        await withCheckedContinuation { continuation in
+            writeChapters(chapters, for: bookUrl) { [initialScan] result in
+                // 此时仍在仓库队列上，等首次扫描完成再生成下载清单，不阻塞界面。
+                initialScan.wait()
+                switch result {
+                case .success: continuation.resume(returning: true)
+                case .failure: continuation.resume(returning: false)
+                }
+            }
         }
     }
 
@@ -302,55 +335,130 @@ public final class BookshelfRepository: ObservableObject {
     }
 
     public func saveContent(_ text: String, bookUrl: String, chapterIndex: Int) {
+        writeContent(text, bookUrl: bookUrl, chapterIndex: chapterIndex) { [weak self] saved in
+            if saved { Task { @MainActor [weak self] in self?.objectWillChange.send() } }
+        }
+    }
+
+    /// 下载进度只统计已成功原子写入的章节。
+    func saveDownloadedContent(_ text: String, bookUrl: String, chapterIndex: Int) async -> Bool {
+        await withCheckedContinuation { continuation in
+            writeContent(text, bookUrl: bookUrl, chapterIndex: chapterIndex) { saved in
+                continuation.resume(returning: saved)
+            }
+        }
+    }
+
+    private func writeContent(_ text: String, bookUrl: String, chapterIndex: Int,
+                              completion: @escaping @Sendable (Bool) -> Void) {
+        let key = Self.hash(bookUrl)
         let url = contentURL(bookUrl: bookUrl, chapterIndex: chapterIndex)
-        queue.async {
-            try? text.write(to: url, atomically: true, encoding: .utf8)
+        queue.async { [contentIndex, initialScan] in
+            guard !text.allSatisfy(\.isWhitespace) else {
+                completion(false)
+                return
+            }
+            initialScan.wait()
+            do {
+                try text.write(to: url, atomically: true, encoding: .utf8)
+                contentIndex.withLock { $0[key, default: CachedChapters()].insert(chapterIndex) }
+                completion(true)
+            } catch {
+                completion(false)
+            }
         }
     }
 
     public func loadContent(bookUrl: String, chapterIndex: Int) -> String? {
         flush()
-        return try? String(contentsOf: contentURL(bookUrl: bookUrl, chapterIndex: chapterIndex),
-                    encoding: .utf8)
+        let url = contentURL(bookUrl: bookUrl, chapterIndex: chapterIndex)
+        guard let text = try? String(contentsOf: url, encoding: .utf8),
+              !text.allSatisfy(\.isWhitespace) else { return nil }
+        return text
     }
 
     public func hasContent(bookUrl: String, chapterIndex: Int) -> Bool {
-        FileManager.default.fileExists(
-            atPath: contentURL(bookUrl: bookUrl, chapterIndex: chapterIndex).path
-        )
+        if initialScan.wait(timeout: .now()) == .timedOut {
+            return FileManager.default.fileExists(atPath: contentURL(bookUrl: bookUrl, chapterIndex: chapterIndex).path)
+        }
+        return cachedChapters(for: bookUrl).indexes.contains(chapterIndex)
     }
 
-    /// 已缓存正文的章节下标集合。
-    ///
-    /// 一次目录扫描得出结果，避免长目录逐章调用 `hasContent`
-    /// 造成成百上千次磁盘查询（千章级书籍每次界面重绘都会卡顿）。
-    public func cachedChapterIndexes(bookUrl: String) -> Set<Int> {
-        flush()
-        let prefix = "c_\(Self.hash(bookUrl))_"
-        let suffix = ".txt"
-        guard let items = try? FileManager.default.contentsOfDirectory(atPath: cacheDirectory.path) else {
-            return []
+    /// 保留连续前缀长度。目录变短后，范围外的旧章节不能抵消范围内的缺章。
+    public struct CachedChapters: Sendable {
+        public private(set) var indexes = Set<Int>()
+        private var prefixCount = 0
+        private var highestIndex = -1
+
+        fileprivate mutating func insert(_ index: Int) {
+            guard index >= 0 else { return }
+            indexes.insert(index)
+            highestIndex = max(index, highestIndex)
+            if index == prefixCount {
+                while indexes.contains(prefixCount) { prefixCount += 1 }
+            }
         }
-        var result: Set<Int> = []
-        for name in items where name.hasPrefix(prefix) && name.hasSuffix(suffix) {
-            let middle = name.dropFirst(prefix.count).dropLast(suffix.count)
-            if let index = Int(middle) { result.insert(index) }
+
+        public func isComplete(total: Int) -> Bool {
+            total > 0 && prefixCount >= total
+        }
+
+        public func count(total: Int) -> Int {
+            if highestIndex < total { return indexes.count }
+            if isComplete(total: total) { return total }
+            return indexes.count(where: { $0 < total })
+        }
+    }
+
+    private nonisolated static func scanContents(in directory: URL) -> [String: CachedChapters] {
+        var result: [String: CachedChapters] = [:]
+        let keys: Set<URLResourceKey> = [.isRegularFileKey, .fileSizeKey]
+        guard let files = try? FileManager.default.contentsOfDirectory(
+            at: directory, includingPropertiesForKeys: Array(keys)
+        ) else { return result }
+        for file in files {
+            let name = file.lastPathComponent
+            guard name.hasPrefix("c_"), name.hasSuffix(".txt"),
+                  let separator = name.lastIndex(of: "_"),
+                  let index = Int(name[name.index(after: separator)...].dropLast(4)), index >= 0,
+                  let values = try? file.resourceValues(forKeys: keys),
+                  values.isRegularFile == true, (values.fileSize ?? 0) > 0 else { continue }
+            let key = String(name[..<separator].dropFirst(2))
+            result[key, default: CachedChapters()].insert(index)
         }
         return result
+    }
+
+    /// 界面展示用快照，不触发目录扫描。
+    public func cachedChapters(for bookUrl: String) -> CachedChapters {
+        let key = Self.hash(bookUrl)
+        return contentIndex.withLock { $0[key] ?? CachedChapters() }
+    }
+
+    /// 同步查询，包含先前排队的写入。界面展示用 cachedChapters(for:)。
+    public func cachedChapterIndexes(bookUrl: String) -> Set<Int> {
+        initialScan.wait()
+        flush()
+        return cachedChapters(for: bookUrl).indexes
     }
 
     /// 清理指定书籍的全部缓存
     public func clearCache(for bookUrl: String) {
         // 注意：只清正文与目录缓存，保留书签（bm_）
-        let prefix = "c_\(Self.hash(bookUrl))_"
-        let tocName = "toc_\(Self.hash(bookUrl)).json"
+        cacheWillClear.send(bookUrl)
+        let key = Self.hash(bookUrl)
+        let prefix = "c_\(key)_"
+        let tocName = "toc_\(key).json"
         let dir = cacheDirectory
-        queue.async {
+        queue.async { [weak self, contentIndex, initialScan] in
+            initialScan.wait()
             let fm = FileManager.default
             guard let items = try? fm.contentsOfDirectory(atPath: dir.path) else { return }
             for name in items where name.hasPrefix(prefix) || name == tocName {
                 try? fm.removeItem(at: dir.appendingPathComponent(name))
             }
+            contentIndex.withLock { $0[key] = nil }
+            Task { @MainActor [weak self] in self?.objectWillChange.send() }
         }
     }
 
@@ -364,6 +472,7 @@ public final class BookshelfRepository: ObservableObject {
             at: cacheDirectory, includingPropertiesForKeys: [.fileSizeKey]
         ) else { return 0 }
         return items.reduce(into: Int64(0)) { total, url in
+            guard url.lastPathComponent.hasPrefix("c_") || url.lastPathComponent.hasPrefix("toc_") else { return }
             let size = (try? url.resourceValues(forKeys: [.fileSizeKey]).fileSize) ?? 0
             total += Int64(size)
         }
@@ -377,13 +486,17 @@ public final class BookshelfRepository: ObservableObject {
     }
 
     public func clearAllCache() {
+        cacheWillClear.send(nil)
         let dir = cacheDirectory
-        queue.async {
+        queue.async { [weak self, contentIndex, initialScan] in
+            initialScan.wait()
             let fm = FileManager.default
             guard let items = try? fm.contentsOfDirectory(atPath: dir.path) else { return }
-            for name in items {
+            for name in items where name.hasPrefix("c_") || name.hasPrefix("toc_") {
                 try? fm.removeItem(at: dir.appendingPathComponent(name))
             }
+            contentIndex.withLock { $0.removeAll() }
+            Task { @MainActor [weak self] in self?.objectWillChange.send() }
         }
     }
 

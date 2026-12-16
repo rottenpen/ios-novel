@@ -13,8 +13,6 @@ struct BookshelfView: View {
     @State private var toast: String?
     @State private var isRefreshing = false
     @State private var showSettings = false
-    /// 每本书已缓存章节数快照（异步扫描，供「已缓存全本」徽标）
-    @State private var cachedCounts: [String: Int] = [:]
     /// 阅读统计（@Observable，数据变化自动刷新）
     @State private var stats = ReadingStatsStore.shared
 
@@ -52,7 +50,6 @@ struct BookshelfView: View {
                 }
             }
             .background(AppBackground())
-            .task { await refreshCachedCounts() }
             .navigationTitle("书架")
             .searchable(text: $searchText, prompt: "筛选书架")
             .toolbar {
@@ -96,15 +93,13 @@ struct BookshelfView: View {
                     downloadBanner
                 }
             }
-            // 下载可能在其他页面发起，结果提示统一在书架也能看到
-            .onChange(of: downloader.message) { _, text in
-                guard let text else { return }
-                toast = text
-                downloader.message = nil
-                Task { await refreshCachedCounts() }
-            }
-            .onChange(of: downloader.progress.completed) { _, _ in
-                Task { await refreshCachedCounts() }
+            .onChange(of: downloader.notice) { _, notice in
+                guard let notice, selectedBook == nil else { return }
+                if let name = shelf.shelfBook(for: notice.bookUrl)?.book.name {
+                    toast = "《\(name)》\(notice.message)"
+                } else {
+                    toast = notice.message
+                }
             }
             .toast($toast)
         }
@@ -326,19 +321,8 @@ struct BookshelfView: View {
 
     // MARK: - 缓存状态
 
-    /// 是否整本已缓存（有目录信息且缓存数 >= 总章数）
     private func isFullyCached(_ item: ShelfBook) -> Bool {
-        item.book.totalChapterNum > 0
-            && (cachedCounts[item.book.bookUrl] ?? 0) >= item.book.totalChapterNum
-    }
-
-    /// 异步扫描每本书的缓存章节数；进入书架、下载推进/结束、刷新目录时调用
-    private func refreshCachedCounts() async {
-        var counts: [String: Int] = [:]
-        for item in shelf.books {
-            counts[item.book.bookUrl] = shelf.cachedChapterIndexes(bookUrl: item.book.bookUrl).count
-        }
-        cachedCounts = counts
+        shelf.cachedChapters(for: item.book.bookUrl).isComplete(total: item.book.totalChapterNum)
     }
 
     // MARK: - 菜单与操作

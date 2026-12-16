@@ -19,9 +19,6 @@ struct BookDetailView: View {
     @State private var showAllChapters = false
     @State private var readingChapter: ReadingTarget?
     @State private var introExpanded = false
-    /// 已缓存章节下标快照。一次目录扫描得出，供菜单与目录区复用，
-    /// 避免千章级书籍每次界面重绘都逐章查盘；下载推进时刷新。
-    @State private var cachedSnapshot: Set<Int> = []
 
     init(book: Book) {
         self.book = book
@@ -73,8 +70,8 @@ struct BookDetailView: View {
                         } label: {
                             Label(downloadTitle, systemImage: "arrow.down.circle")
                         }
-                        .disabled(chapters.isEmpty || source == nil || downloader.isDownloading)
-                        if uncachedCount > 0, uncachedCount < chapters.count {
+                        .disabled(uncachedCount == 0 || source == nil || downloader.isDownloading)
+                        if currentChapterIndex > 0, uncachedCount > 0 {
                             Button {
                                 startDownload(fromCurrent: true)
                             } label: {
@@ -83,19 +80,17 @@ struct BookDetailView: View {
                             .disabled(source == nil || downloader.isDownloading)
                         }
                     }
-                    if !downloader.failedChapters.isEmpty, !downloader.isDownloading {
+                    if !downloader.isDownloading, retryCount > 0 {
                         Button {
                             retryFailed()
                         } label: {
-                            Label("重试失败的 \(downloader.failedChapters.count) 章", systemImage: "arrow.clockwise.circle")
+                            Label("重试失败的 \(retryCount) 章", systemImage: "arrow.clockwise.circle")
                         }
                         .disabled(source == nil)
                     }
                     if cachedCount > 0 {
                         Button(role: .destructive) {
                             shelf.clearCache(for: detail.bookUrl)
-                            shelf.flush()
-                            refreshCachedSnapshot()
                             toast = "已清除本书缓存"
                         } label: {
                             Label("清除本书缓存", systemImage: "trash.slash")
@@ -105,8 +100,7 @@ struct BookDetailView: View {
                     if inShelf {
                         Divider()
                         Button(role: .destructive) {
-                            shelf.remove(detail.bookUrl)
-                            toast = "已移出书架"
+                            toggleShelf()
                         } label: {
                             Label("移出书架", systemImage: "trash")
                         }
@@ -116,21 +110,10 @@ struct BookDetailView: View {
                 }
             }
         }
-        .task {
-            await loadAll(force: false)
-            // 目录就绪后再扫一次，首次进入即可显示正确的已缓存数
-            refreshCachedSnapshot()
-        }
-        // 下载结束后的结果提示统一走详情页的 toast
-        .onChange(of: downloader.message) { _, text in
-            guard let text else { return }
-            toast = text
-            refreshCachedSnapshot()
-            downloader.message = nil
-        }
-        // 每完成一章就刷新目录里的已下载标记
-        .onChange(of: downloader.progress.completed) { _, _ in
-            refreshCachedSnapshot()
+        .task { await loadAll(force: false) }
+        .onChange(of: downloader.notice) { _, notice in
+            guard let notice, notice.bookUrl == detail.bookUrl, readingChapter == nil else { return }
+            toast = notice.message
         }
         .fullScreenCover(item: $readingChapter) { target in
             ReaderHostView(
@@ -262,16 +245,14 @@ struct BookDetailView: View {
                     }
                 } icon: {
                     Image(systemName: isDownloadingThis ? "stop.circle"
-                          : (uncachedCount == 0 ? "checkmark.circle.fill" : "arrow.down.circle"))
+                          : (isFullyCached ? "checkmark.circle.fill" : "arrow.down.circle"))
                 }
                 .frame(maxWidth: .infinity)
             }
             .buttonStyle(PressableBorderedButtonStyle(
-                tint: isDownloadingThis ? .secondary : (uncachedCount == 0 ? .green : DS.accent)
+                tint: isDownloadingThis ? .secondary : (isFullyCached ? .green : DS.accent)
             ))
-            .disabled(chapters.isEmpty || source == nil
-                      || (!isDownloadingThis && uncachedCount == 0)
-                      || (!isDownloadingThis && downloader.isDownloading))
+            .disabled(!isDownloadingThis && (source == nil || uncachedCount == 0 || downloader.isDownloading))
         }
     }
 
@@ -290,17 +271,19 @@ struct BookDetailView: View {
         downloader.isDownloading(bookUrl: detail.bookUrl)
     }
 
-    private var cachedIndexes: Set<Int> { cachedSnapshot }
-
-    /// 只统计当前目录范围内的缓存，避免换源后残留文件让计数虚高
-    private var cachedCount: Int {
-        let cached = cachedSnapshot
-        return chapters.indices.reduce(into: 0) { total, index in
-            if cached.contains(index) { total += 1 }
-        }
+    private var cached: BookshelfRepository.CachedChapters {
+        shelf.cachedChapters(for: detail.bookUrl)
     }
 
-    private var uncachedCount: Int { max(0, chapters.count - cachedCount) }
+    private var cachedCount: Int { cached.count(total: chapters.count) }
+    private var uncachedCount: Int { chapters.count - cachedCount }
+    private var isFullyCached: Bool { cached.isComplete(total: chapters.count) }
+
+    private var retryCount: Int {
+        let indexes = cached.indexes
+        return downloader.retryableChapters(for: detail, chapters: chapters)
+            .filter { !indexes.contains($0) }.count
+    }
 
     private var downloadTitle: String {
         if chapters.isEmpty { return "下载全本" }
@@ -338,10 +321,6 @@ struct BookDetailView: View {
         }
         .frame(maxWidth: .infinity, alignment: .leading)
         .cardStyle()
-    }
-
-    private func refreshCachedSnapshot() {
-        cachedSnapshot = shelf.cachedChapterIndexes(bookUrl: detail.bookUrl)
     }
 
     private func startDownload(fromCurrent: Bool = false) {
@@ -432,8 +411,8 @@ struct BookDetailView: View {
 
             let preview = showAllChapters ? chapters : Array(chapters.prefix(20))
             // 复用同一份缓存快照，整段目录只读一次
-            let cached = cachedSnapshot
-            VStack(spacing: 0) {
+            let indexes = cached.indexes
+            LazyVStack(spacing: 0) {
                 ForEach(preview) { chapter in
                     Button {
                         startReading(at: chapters.firstIndex { $0.id == chapter.id } ?? chapter.index)
@@ -449,7 +428,7 @@ struct BookDetailView: View {
                                     .font(.caption2)
                                     .foregroundStyle(.orange)
                             }
-                            if cached.contains(chapter.index) {
+                            if indexes.contains(chapter.index) {
                                 Image(systemName: "arrow.down.circle.fill")
                                     .font(.caption2)
                                     .foregroundStyle(DS.accent.opacity(0.6))
@@ -538,7 +517,7 @@ struct BookDetailView: View {
                 }
             }
         }
-        toast = inShelf ? "已移出书架" : "已加入书架"
+        toast = inShelf ? "已加入书架" : "已移出书架"
     }
 
     private func startReading(at index: Int? = nil) {

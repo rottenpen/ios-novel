@@ -642,7 +642,9 @@ public enum WebBook {
                     )
                 }
                 let nextResponse = try await nextAnalyze.getStrResponse()
-                guard let nextBody = nextResponse.body, !nextBody.isEmpty else { break }
+                guard let nextBody = nextResponse.body, !nextBody.isEmpty else {
+                    throw HTTPError.emptyBody(capturedNextUrl)
+                }
                 let page = try await RuleExecutor.run {
                     parseContentPage(
                         book: book, bookData: bookData, source: source, chapter: chapter,
@@ -667,7 +669,9 @@ public enum WebBook {
                             )
                         }
                         let res = try await analyze.getStrResponse()
-                        guard let pageBody = res.body else { return (index, "") }
+                        guard let pageBody = res.body, !pageBody.isEmpty else {
+                            throw HTTPError.emptyBody(urlStr)
+                        }
                         let page = try await RuleExecutor.run {
                             parseContentPage(
                                 book: book, bookData: bookData, source: source, chapter: chapter,
@@ -688,6 +692,11 @@ public enum WebBook {
             }
         }
 
+        // 缺页时不能把其余分页拼成一章缓存，否则续传会永久跳过这章。
+        if contentList.count > 1, !chapter.isVolume,
+           contentList.contains(where: { $0.allSatisfy(\.isWhitespace) }) {
+            throw HTTPError.emptyBody(chapter.url)
+        }
         var contentStr = contentList.joined(separator: "\n")
 
         // 全文替换规则

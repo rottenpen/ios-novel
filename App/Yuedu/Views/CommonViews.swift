@@ -217,8 +217,9 @@ struct ToastModifier: ViewModifier {
                 ToastView(text: message, isError: isError)
                     .padding(.bottom, 80)
                     .transition(.move(edge: .bottom).combined(with: .opacity))
-                    .task {
+                    .task(id: message) {
                         try? await Task.sleep(nanoseconds: 2_200_000_000)
+                        guard !Task.isCancelled, self.message == message else { return }
                         withAnimation(DS.Motion.gentle) { self.message = nil }
                     }
             }

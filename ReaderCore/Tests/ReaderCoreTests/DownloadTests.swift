@@ -37,6 +37,7 @@ struct DownloadTests {
             if !manager.isDownloading { return }
             try? await Task.sleep(nanoseconds: 20_000_000)
         }
+        Issue.record("下载任务未按时结束")
     }
 
     @Test("整本下载写入全部正文并汇报进度")
@@ -132,6 +133,181 @@ struct DownloadTests {
         #expect(shelf.loadContent(bookUrl: book.bookUrl, chapterIndex: 5) == "正文-5")
     }
 
+    @Test("失败章节只能由原书重试，已补齐后清空失败记录")
+    func retryIsBookScoped() async throws {
+        let directory = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        defer { try? FileManager.default.removeItem(at: directory) }
+        let shelf = BookshelfRepository(directory: directory)
+        let first = makeBook()
+        let other = makeBook("https://example.invalid/other")
+        let chapters = makeChapters(3)
+        let manager = DownloadManager { _, book, chapter, _ in
+            if book.bookUrl == first.bookUrl, chapter.index == 1 { throw URLError(.timedOut) }
+            return "正文"
+        }
+        manager.start(book: first, chapters: chapters, source: makeSource(), shelf: shelf)
+        await waitUntilIdle(manager)
+        #expect(manager.failedChapters == [1])
+        var differentSource = first
+        differentSource.origin = "https://another.invalid"
+        var reordered = chapters
+        reordered.swapAt(0, 1)
+        #expect(manager.retryableChapters(for: differentSource, chapters: chapters).isEmpty)
+        #expect(manager.retryableChapters(for: first, chapters: reordered).isEmpty)
+        #expect(manager.retryableChapters(for: other, chapters: chapters).isEmpty)
+        manager.retryFailed(book: other, chapters: chapters, source: makeSource(), shelf: shelf)
+        #expect(!manager.isDownloading)
+        await waitUntilIdle(manager)
+        #expect(shelf.cachedChapterIndexes(bookUrl: other.bookUrl).isEmpty)
+        #expect(manager.failedChapters == [1])
+
+        // 用户已经在阅读器里补齐失败章节，再点重试时不能留下旧的失败提示。
+        shelf.saveContent("阅读时补齐", bookUrl: first.bookUrl, chapterIndex: 1)
+        shelf.flush()
+        manager.retryFailed(book: first, chapters: chapters, source: makeSource(), shelf: shelf)
+        await waitUntilIdle(manager)
+        #expect(manager.failedChapters.isEmpty)
+        #expect(manager.progress.skipped == 1)
+    }
+
+    @Test("空白正文和写入失败不算成功")
+    func invalidContentAndWriteFailure() async throws {
+        let directory = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        defer { try? FileManager.default.removeItem(at: directory) }
+        let shelf = BookshelfRepository(directory: directory)
+        let book = makeBook()
+        let chapters = makeChapters(2)
+        let content = directory.appendingPathComponent("content")
+        let manager = DownloadManager { _, _, chapter, _ in
+            if chapter.index == 0 { return " \n　 " }
+            // 目录已保存，正文返回前让存储变为不可写。
+            try FileManager.default.removeItem(at: content)
+            try Data().write(to: content)
+            return "正文"
+        }
+        manager.start(book: book, chapters: chapters, source: makeSource(), shelf: shelf, range: [0])
+        await waitUntilIdle(manager)
+        #expect(manager.failedChapters == [0])
+        #expect(manager.progress.completed == 0)
+        #expect(!shelf.hasContent(bookUrl: book.bookUrl, chapterIndex: 0))
+
+        manager.start(book: book, chapters: chapters, source: makeSource(), shelf: shelf, range: [1])
+        await waitUntilIdle(manager)
+        #expect(manager.progress.completed == 0)
+        #expect(manager.progress.failed == 1)
+        #expect(manager.failedChapters == [1])
+    }
+
+    @Test("清除本书缓存后重新下载，冷启动可离线打开目录与正文")
+    func redownloadAfterClear() async throws {
+        let directory = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        defer { try? FileManager.default.removeItem(at: directory) }
+        let shelf = BookshelfRepository(directory: directory)
+        let book = makeBook()
+        let chapters = makeChapters(2)
+        _ = shelf.beginReading(book: book, chapters: chapters, chapterIndex: 1)
+        shelf.clearCache(for: book.bookUrl)
+        shelf.flush()
+        let manager = DownloadManager { _, _, _, _ in "已下载" }
+        manager.start(book: book, chapters: chapters, source: makeSource(), shelf: shelf)
+        await waitUntilIdle(manager)
+        let restored = BookshelfRepository(directory: directory)
+        #expect(restored.resumeCandidate()?.chapters == chapters)
+        #expect(restored.loadContent(bookUrl: book.bookUrl, chapterIndex: 1) == "已下载")
+    }
+
+    @Test("移出书架后在途请求不能写回已清除的缓存")
+    func removeWhileDownloading() async throws {
+        let directory = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        defer { try? FileManager.default.removeItem(at: directory) }
+        let shelf = BookshelfRepository(directory: directory)
+        let book = makeBook()
+        let chapters = makeChapters(3)
+        shelf.add(book)
+        let manager = DownloadManager { _, book, _, _ in
+            await MainActor.run { shelf.remove(book.bookUrl) }
+            return "旧正文"
+        }
+        manager.start(book: book, chapters: chapters, source: makeSource(), shelf: shelf, maxConcurrent: 1)
+        await waitUntilIdle(manager)
+        #expect(manager.progress.completed == 0)
+        #expect(shelf.cachedChapterIndexes(bookUrl: book.bookUrl).isEmpty)
+        #expect(shelf.loadChapters(for: book.bookUrl).isEmpty)
+    }
+
+    @Test("分页缺失的章节不缓存，重试只请求失败章节，重新启动可离线读完整内容")
+    func pagedDownloadAndRetry() async throws {
+        let requests = Mutex<[String]>([])
+        let server = try TestHTTPServer { request in
+            let firstAttempt = requests.withLock { history in
+                let first = !history.contains(request.target)
+                history.append(request.target)
+                return first
+            }
+            switch request.target {
+            case "/a":
+                return .init(body: "<p>上半章</p><a href='/a2'>下一页</a>")
+            case "/a2":
+                return .init(body: firstAttempt ? "" : "<p>下半章</p><a href='/b'>下一章</a>")
+            case "/b":
+                return .init(body: "<p>第二章正文</p>")
+            default:
+                return .init(status: 404)
+            }
+        }
+        let directory = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        defer { try? FileManager.default.removeItem(at: directory) }
+        let shelf = BookshelfRepository(directory: directory)
+        var source = makeSource()
+        source.bookSourceUrl = server.baseURL
+        var content = ContentRule()
+        content.content = "tag.p@text"
+        content.nextContentUrl = "tag.a@href"
+        source.ruleContent = content
+        var book = makeBook(server.baseURL + "/book")
+        book.origin = source.bookSourceUrl
+        var chapters = makeChapters(2)
+        chapters[0].url = server.baseURL + "/a"
+        chapters[1].url = server.baseURL + "/b"
+        let manager = DownloadManager()
+        manager.start(book: book, chapters: chapters, source: source, shelf: shelf)
+        await waitUntilIdle(manager)
+        #expect(manager.failedChapters == [0])
+        #expect(shelf.loadContent(bookUrl: book.bookUrl, chapterIndex: 0) == nil)
+        manager.retryFailed(book: book, chapters: chapters, source: source, shelf: shelf)
+        await waitUntilIdle(manager)
+        #expect(manager.failedChapters.isEmpty)
+        #expect(requests.withLock { $0.sorted() } == ["/a", "/a", "/a2", "/a2", "/b"])
+        let restored = BookshelfRepository(directory: directory)
+        let text = try #require(restored.loadContent(bookUrl: book.bookUrl, chapterIndex: 0))
+        #expect(text.contains("上半章") && text.contains("下半章") && !text.contains("第二章正文"))
+        #expect(restored.cachedChapterIndexes(bookUrl: book.bookUrl) == [0, 1])
+    }
+
+    @Test("缓存索引按目录范围判断缺章，重启与清理后状态一致")
+    func cacheCoverage() async throws {
+        let directory = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        defer { try? FileManager.default.removeItem(at: directory) }
+        let book = makeBook()
+        let shelf = BookshelfRepository(directory: directory)
+        for index in [0, 2, 3] {
+            shelf.saveContent("正文", bookUrl: book.bookUrl, chapterIndex: index)
+        }
+        shelf.flush()
+        let restored = BookshelfRepository(directory: directory)
+        #expect(restored.cachedChapterIndexes(bookUrl: book.bookUrl) == [0, 2, 3])
+        let snapshot = restored.cachedChapters(for: book.bookUrl)
+        #expect(snapshot.count(total: 3) == 2)
+        #expect(!snapshot.isComplete(total: 3))
+        #expect(!snapshot.isComplete(total: 0))
+        restored.saveContent("补齐", bookUrl: book.bookUrl, chapterIndex: 1)
+        restored.flush()
+        #expect(restored.cachedChapters(for: book.bookUrl).isComplete(total: 4))
+        restored.clearCache(for: book.bookUrl)
+        restored.flush()
+        #expect(!restored.cachedChapters(for: book.bookUrl).isComplete(total: 4))
+    }
+
     @Test("取消后停止下载，已完成部分保留")
     func cancelKeepsFinished() async throws {
         let directory = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
@@ -163,6 +339,42 @@ struct DownloadTests {
         #expect(manager.progress.completed == settled)
     }
 
+    @Test("停止后立即续传，跳过已成功写入的章节")
+    func resumeImmediately() async throws {
+        let directory = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        defer { try? FileManager.default.removeItem(at: directory) }
+        let shelf = BookshelfRepository(directory: directory)
+        let book = makeBook()
+        let chapters = makeChapters(4)
+        let calls = Mutex<[Int]>([])
+        let manager = DownloadManager { _, _, chapter, _ in
+            let firstAttempt = calls.withLock { calls in
+                let first = !calls.contains(chapter.index)
+                calls.append(chapter.index)
+                return first
+            }
+            if firstAttempt && chapter.index == 1 {
+                try? await Task.sleep(for: .seconds(10))
+                return "旧请求"
+            }
+            return "正文\(chapter.index)"
+        }
+        manager.start(book: book, chapters: chapters, source: makeSource(), shelf: shelf, maxConcurrent: 1)
+        for _ in 0..<400 {
+            if calls.withLock({ $0.contains(1) }) { break }
+            try await Task.sleep(for: .milliseconds(10))
+        }
+        try #require(manager.progress.completed == 1)
+        manager.cancel()
+        manager.start(book: book, chapters: chapters, source: makeSource(), shelf: shelf, maxConcurrent: 1)
+        await waitUntilIdle(manager)
+        #expect(manager.progress.completed == 3)
+        #expect(manager.progress.skipped == 1)
+        #expect(manager.failedChapters.isEmpty)
+        #expect(calls.withLock { $0 } == [0, 1, 1, 2, 3])
+        #expect(shelf.loadContent(bookUrl: book.bookUrl, chapterIndex: 1) == "正文1")
+    }
+
     @Test("指定范围下载与边界处理")
     func rangeAndGuards() async throws {
         let directory = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
@@ -177,7 +389,7 @@ struct DownloadTests {
         #expect(manager.isDownloading == false)
 
         // 越界下标被过滤，只下载 7、8、9
-        manager.start(book: book, chapters: chapters, source: makeSource(), shelf: shelf, range: [7, 8, 9, 99, -1])
+        manager.start(book: book, chapters: chapters, source: makeSource(), shelf: shelf, range: [7, 8, 9, 99, -1, 8, 9])
         await waitUntilIdle(manager)
         #expect(manager.progress.completed == 3)
         #expect(shelf.loadContent(bookUrl: book.bookUrl, chapterIndex: 7) == "正文-7")
@@ -314,11 +526,14 @@ struct CacheSizeTests {
         #expect(size > 0)
         #expect(size == shelf.cacheSize())  // 同步与异步结果一致
 
-        // 清全部：两本书都被清掉
+        shelf.addBookmark(bookUrl: "book://a", chapterIndex: 1, chapterTitle: "第一章",
+                          position: 0, excerpt: "书签")
+        // 清全部：两本书的缓存都会清理，保留书签
         shelf.clearAllCache()
         shelf.flush()
         #expect(shelf.cacheSize() == 0)
         #expect(shelf.cachedChapterIndexes(bookUrl: "book://a").isEmpty)
         #expect(shelf.cachedChapterIndexes(bookUrl: "book://b").isEmpty)
+        #expect(shelf.bookmarks(for: "book://a").count == 1)
     }
 }
